@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=Caelestia Wallpaper
+Comment=Automatically changes your wallpaper every few minutes
+Exec=pyrandwallpaper
+Icon=preferences-desktop-wallpaper
+Terminal=false
+Categories=Utility;DesktopSettings;
+StartupNotify=false
+X-GNOME-Autostart-enabled=true
