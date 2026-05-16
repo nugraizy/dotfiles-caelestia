@@ -2,11 +2,13 @@ import sys
 import subprocess
 import os
 import json
+import hashlib
+import threading
 from PyQt6.QtWidgets import (
     QApplication, QSystemTrayIcon, QMenu, QInputDialog, QMessageBox
 )
 from PyQt6.QtGui import QIcon, QAction
-from PyQt6.QtCore import QTimer, QDir, QLockFile, Qt
+from PyQt6.QtCore import QTimer, QDir, QLockFile
 
 if getattr(sys, "_MEIPASS", False):
     base_path = sys._MEIPASS
@@ -18,16 +20,19 @@ DEFAULT_INTERVAL_MIN = 3
 
 CONFIG_DIR = os.path.join(os.path.expanduser("~"), ".config", "caelestia")
 CONFIG_PATH = os.path.join(CONFIG_DIR, "settings.json")
-
+WALLPAPER_DIR = os.path.join(os.path.expanduser("~"), "Pictures", "Wallpapers")
+DB_PATH = os.path.join(CONFIG_DIR, "wallpapers.json")
 
 class WallpaperTrayApp:
     def __init__(self):
         self.app = QApplication(sys.argv)
         self.app.setQuitOnLastWindowClosed(False)
 
-        self.current_interval_min = self.load_config()
+        self.current_interval_min, self.mode = self.load_config()
         self.current_interval = self.current_interval_min * 60 * 1000
         self.remaining_ms = self.current_interval
+
+        self.mode = getattr(self, "mode", "both")
 
         self.tray = QSystemTrayIcon(QIcon(ICON_PATH))
         self.tray.setToolTip("Caelestia Wallpaper Automation")
@@ -36,7 +41,12 @@ class WallpaperTrayApp:
         self.timer.timeout.connect(self.update_countdown)
         self.timer.setInterval(1000)
 
+        self.db_timer = QTimer()
+        self.db_timer.timeout.connect(self.update_wallpaper_db)
+        self.db_timer.start(60000)
+
         self._create_menu()
+        threading.Thread(target=self.update_wallpaper_db, daemon=True).start()
         self.apply_preset_state()
         self.start_timer(initial=True)
 
@@ -64,6 +74,7 @@ class WallpaperTrayApp:
         self.menu.addAction(self.stop_action)
 
         self.menu.addMenu(self._create_timer_menu())
+        self.menu.addMenu(self._create_mode_menu())
         self.menu.addSeparator()
 
         self.about_action = QAction("About", self.menu)
@@ -95,22 +106,39 @@ class WallpaperTrayApp:
 
     def load_config(self):
         os.makedirs(CONFIG_DIR, exist_ok=True)
-        if not os.path.exists(CONFIG_PATH):
-            self.save_config(DEFAULT_INTERVAL_MIN)
-            return DEFAULT_INTERVAL_MIN
+    
+        config = {
+            "minutes": DEFAULT_INTERVAL_MIN,
+            "mode": "both",
+        }
+    
+        if os.path.exists(CONFIG_PATH):
+            try:
+                with open(CONFIG_PATH, "r") as file:
+                    saved = json.load(file)
+                    config.update(saved)
+            except Exception as e:
+                print(f"Error loading config: {e}")
+    
+        return config["minutes"], config["mode"]
 
+    def save_config(self, minutes=None, mode=None):
+        config = {
+            "minutes": self.current_interval_min,
+            "mode": self.mode,
+        }
         try:
-            with open(CONFIG_PATH, "r") as file:
-                data = json.load(file)
-                return data.get("minutes", DEFAULT_INTERVAL_MIN)
-        except:
-            return DEFAULT_INTERVAL_MIN
-
-    def save_config(self, minutes):
-        with open(CONFIG_PATH, "w") as file:
-            json.dump({"minutes": minutes}, file)
+             with open(CONFIG_PATH, "w") as file:
+                json.dump(config, file)
+        except Exception as e:
+            print(f"Error saving config: {e}")
 
     def apply_preset_state(self):
+        for mode in self.mode_actions:
+            is_current = mode == self.mode
+            self.mode_actions[mode].setChecked(is_current)
+            self.mode_actions[mode].setEnabled(not is_current)
+
         for action in self.timer_actions:
             minutes = int(action.text().split()[0])
             is_current = minutes == self.current_interval_min
@@ -128,7 +156,26 @@ class WallpaperTrayApp:
         self.title_action.setText(f"Time Left: {mins:02d}:{secs:02d}")
 
     def run_wallpaper(self):
-        subprocess.Popen(["caelestia", "wallpaper", "-r"])
+        self.update_wallpaper_db()
+        db = self.load_wallpaper_db()
+
+        if not db:
+            self._notify("No wallpapers detected.")
+            return
+
+        if self.mode == "both":
+            subprocess.Popen(["caelestia", "wallpaper", "-r", WALLPAPER_DIR])
+            return
+
+        filtered = [w for w in db if w["mode"] == self.mode]
+        if not filtered:
+            self._notify(f"No {self.mode} wallpapers found. Switching to Both.")
+            self.set_mode("both")
+            return
+
+        choice = filtered[int(os.urandom(1)[0]) % len(filtered)]
+        path = os.path.join(WALLPAPER_DIR, choice["pathname"])
+        subprocess.Popen(["caelestia", "wallpaper", "-f", path])
 
     def start_timer(self, initial=False):
         self.remaining_ms = self.current_interval
@@ -146,6 +193,19 @@ class WallpaperTrayApp:
     def _update_timer_state(self, running):
         self.start_action.setEnabled(not running)
         self.stop_action.setEnabled(running)
+
+    def _create_mode_menu(self):
+        self.mode_menu = QMenu("Mode", self.menu)
+        self.mode_actions = {}
+
+        modes = ["dark", "light", "both"]
+        for mode in modes:
+            action = QAction(mode.capitalize(), self.menu, checkable=True)
+            action.triggered.connect(lambda _, m=mode: self.set_mode(m))
+            self.mode_menu.addAction(action)
+            self.mode_actions[mode] = action
+
+        return self.mode_menu
 
     def set_timer(self, minutes):
         self.current_interval_min = minutes
@@ -172,6 +232,30 @@ class WallpaperTrayApp:
             self.start_timer(False)
         self._notify(f"Custom timer set to {minutes} min")
 
+    def set_mode(self, mode):
+        db = self.load_wallpaper_db()
+        filtered = [w for w in db if w["mode"] == mode]
+
+        if mode != "both" and not filtered:
+            self.mode_actions[mode].setEnabled(False)
+
+            self.mode = "both"
+            self.mode_actions["both"].setChecked(True)
+            self.mode_actions["both"].setEnabled(False)
+
+            self.save_config()
+            self._notify(f"No {mode} wallpapers available. Switching to Both.")
+            return
+
+        self.mode = mode
+        self.save_config()
+
+        for m, action in self.mode_actions.items():
+            action.setChecked(m == mode)
+            action.setEnabled(m != mode)
+
+        self._notify(f"Mode set to {mode.capitalize()}")
+
     def show_about(self):
         msg = QMessageBox()
         msg.setWindowTitle("About Caelestia")
@@ -184,9 +268,64 @@ class WallpaperTrayApp:
         msg.setStandardButtons(QMessageBox.StandardButton.Ok)
         msg.setIcon(QMessageBox.Icon.Information)
         msg.exec()
+        
+    def update_wallpaper_db(self):
+        os.makedirs(CONFIG_DIR, exist_ok=True)
+        old_db = self.load_wallpaper_db()
+        old_map = {item["pathname"]: item for item in old_db}
+
+        wallpapers = []
+
+        if not os.path.exists(WALLPAPER_DIR):
+            return
+
+        for filename in os.listdir(WALLPAPER_DIR):
+            filepath = os.path.join(WALLPAPER_DIR, filename)
+            if not os.path.isfile(filepath):
+                continue
+
+            with open(filepath, "rb") as f:
+                file_hash = hashlib.md5(f.read()).hexdigest()
+            cached = old_map.get(filename)
+
+            if cached and cached.get("hash") == file_hash:
+                wallpapers.append(cached)
+                continue
+
+            result = subprocess.run(
+                ["caelestia", "wallpaper", "--print", filepath],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                timeout=2
+            )
+
+            try:
+                data = json.loads(result.stdout)
+                mode = data.get("mode", "both")
+            except:
+                mode = "both"
+
+            wallpapers.append({
+                "pathname": filename,
+                "mode": mode,
+                "hash": file_hash
+            })
+
+        with open(DB_PATH, "w") as f:
+            json.dump(wallpapers, f, indent=2)
+
+    def load_wallpaper_db(self):
+        if os.path.exists(DB_PATH):
+            try:
+                with open(DB_PATH, "r") as f:
+                    return json.load(f)
+            except:
+                return []
+        return []
 
     def open_wallpaper_folder(self):
-        path = os.path.join(os.path.expanduser("~"), "Pictures", "Wallpapers")
+        path = WALLPAPER_DIR
         subprocess.Popen(["gio", "open", path])
 
     def quit(self):

@@ -27,7 +27,7 @@
         },
         "transparency": {
             "enabled": true,
-            "base": 0.21,
+            "base": 0.211,
             "layers": 0.1
         }
     },
@@ -63,20 +63,20 @@
             "criticalLevel": 3
         },
         "idle": {
-            "lockBeforeSleep": true,
+            "lockBeforeSleep": false,
             "inhibitWhenAudio": true,
             "timeouts": [
                 {
-                    "timeout": 180,
+                    "timeout": 99999,
                     "idleAction": "lock"
                 },
                 {
-                    "timeout": 300,
+                    "timeout": 99999,
                     "idleAction": "dpms off",
                     "returnAction": "dpms on"
                 },
                 {
-                    "timeout": 600,
+                    "timeout": 99999,
                     "idleAction": ["systemctl", "suspend-then-hibernate"]
                 }
             ]
@@ -155,7 +155,7 @@
         },
         "tray": {
             "background": true,
-            "compact": true,
+            "compact": false,
             "iconSubs": [],
             "recolour": true
         },
@@ -214,7 +214,7 @@
                 "enabled": true,
                 "dangerous": false
             },
-            
+
             {
                 "name": "Variant",
                 "icon": "colors",
